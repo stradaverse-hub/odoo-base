@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
+from freezegun import freeze_time
 
 from odoo.addons.hr_homeworking.tests.common import TestHrHomeworkingCommon
+from odoo.addons.mail.tests.common import mail_new_test_user
 
 from odoo.tests import tagged
 from datetime import datetime
@@ -107,3 +109,31 @@ class TestHrHomeworkingHrEmployeeLocation(TestHrHomeworkingCommon):
 
         # exception should be deleted
         self.assertEqual(len(created_worklocations), 0, 'should have deleted the worklocation record')
+
+    @freeze_time("2023-10-04")
+    def test_im_status_takes_exceptional_location_of_today(self):
+        alice_user = mail_new_test_user(self.env, login="alice_user", groups="base.group_user")
+        self.assertFalse(alice_user.has_group("hr.group_hr_user"))
+        partner = self.user_employee.partner_id.with_user(alice_user)
+        self.assertEqual(partner.im_status, "office_offline")
+        self.env["homework.location.wizard"].create({
+            "date": datetime(2023, 10, 4),
+            "employee_id": self.employee_emp.id,
+            "weekly": False,
+            "work_location_id": self.work_home.id,
+        }).set_employee_location()
+        self.env.invalidate_all()
+        self.assertEqual(partner.im_status, "home_offline")
+
+    def test_get_views_replace_hw_location_by_date(self):
+        view = self.env["ir.ui.view"].create({
+            "arch": """<tree><field name="name_work_location_display" /></tree>""",
+            "model": "hr.employee",
+            "type": "tree",
+        })
+        # Wednesday January 28 2026
+        with freeze_time("2026-01-28"):
+            got_view = self.env["hr.employee"].get_views([(view.id, "tree")])
+        self.assertTrue("name_work_location_display" in got_view["models"]["hr.employee"])
+        self.assertTrue("wednesday_location_id" in got_view["models"]["hr.employee"])
+        self.assertEqual(got_view["views"]["tree"]["arch"], """<tree><field name="wednesday_location_id"/></tree>""")

@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 # pylint: disable=C0326
-from contextlib import contextmanager
+from contextlib import closing
 
 from odoo.addons.account.tests.common import AccountTestInvoicingCommon
 from odoo.exceptions import UserError
-from odoo.tests import tagged
-from odoo.tests.common import Form
+from odoo.tests import Form, tagged, users
 from odoo import fields, Command
 
 
@@ -219,6 +218,7 @@ class TestAccountMoveReconcile(AccountTestInvoicingCommon):
     def _get_caba_moves(self, moves):
         return moves.search([('tax_cash_basis_origin_move_id', 'in', moves.ids)])
 
+    @users('simple_accountman')
     def test_full_reconcile_bunch_lines(self):
         """ Test the reconciliation with multiple lines at the same time and ensure the result is always a full
         reconcile whatever the number of involved currencies.
@@ -1895,6 +1895,483 @@ class TestAccountMoveReconcile(AccountTestInvoicingCommon):
 
         self.assertTrue(all([line.full_reconcile_id for line in reversed_lines]))
 
+    def _get_partners(self):
+        """ Return [partner_a, partner_b, partner_c] with a freshly created
+        partner_c, for tests exercising reconciliation across several partners.
+        """
+        partner_c = self.env['res.partner'].create({'name': 'partner_c'})
+        return [self.partner_a, self.partner_b, partner_c]
+
+    def _create_posted_move_with_multiple_partners(self, partners, amount=1000.0):
+        """ Create and post a journal entry crediting `amount` on the payable
+        account once per partner in `partners`, balanced by a single debit
+        line on the expense account for the total amount.
+        """
+        move = self.env['account.move'].create({
+            'move_type': 'entry',
+            'line_ids': [
+                Command.create({
+                    'debit': 0.0,
+                    'credit': amount,
+                    'account_id': self.payable_account.id,
+                    'partner_id': partner.id,
+                }) for partner in partners
+            ] + [
+                Command.create({
+                    'debit': amount * len(partners),
+                    'credit': 0.0,
+                    'account_id': self.expense_account.id,
+                }),
+            ],
+        })
+        move.action_post()
+        return move
+
+    def _assert_no_cross_partner_partials(self, lines):
+        """ Assert that every partial reconciliation involving any of `lines`
+        pairs a debit move and a credit move belonging to the same partner.
+        """
+        partials = lines.matched_credit_ids | lines.matched_debit_ids
+        for partial in partials:
+            self.assertEqual(
+                partial.debit_move_id.partner_id,
+                partial.credit_move_id.partner_id,
+                "A partial reconciliation must not mix lines from different partners",
+            )
+
+    def test_reverse_with_multiple_partners(self):
+        """
+        Test that when an entry crediting/debiting several partners on the same
+        account is reversed, each partner's line on the reversal is reconciled
+        with its own corresponding line on the original move, not with another
+        partner's line.
+        """
+        partners = self._get_partners()
+        move = self._create_posted_move_with_multiple_partners(partners)
+
+        lines_to_reconcile = move.line_ids.filtered(lambda x: (
+            x.account_id.reconcile or x.account_id.account_type in ('asset_cash', 'liability_credit_card')
+        ))
+        self.assertRecordValues(lines_to_reconcile, [
+            {'partner_id': partner.id, 'debit': 0.0, 'credit': 1000.0, 'reconciled': False, 'amount_residual': -1000.0}
+            for partner in partners
+        ])
+        reversed_move = move._reverse_moves(cancel=True)
+
+        original_lines = move.line_ids.filtered(lambda x: (
+            x.account_id.reconcile or x.account_id.account_type in ('asset_cash', 'liability_credit_card')
+        ))
+        reversed_lines = reversed_move.line_ids.filtered(lambda x: (
+            x.account_id.reconcile or x.account_id.account_type in ('asset_cash', 'liability_credit_card')
+        ))
+
+        # After the reversal, every line on both sides must be fully reconciled
+        self.assertRecordValues(original_lines, [
+            {'partner_id': partner.id, 'reconciled': True, 'amount_residual': 0.0}
+            for partner in partners
+        ])
+        self.assertRecordValues(reversed_lines, [
+            {'partner_id': partner.id, 'debit': 1000.0, 'credit': 0.0, 'reconciled': True, 'amount_residual': 0.0}
+            for partner in partners
+        ])
+        self.assertTrue(all(line.full_reconcile_id for line in original_lines + reversed_lines))
+
+        # Each partner's original line must be reconciled exclusively with
+        # its own partner's reversal line (same full_reconcile_id, same partner
+        # on both sides of every partial reconciliation).
+        for partner in partners:
+            orig_line = original_lines.filtered(lambda l: l.partner_id == partner)
+            rev_line = reversed_lines.filtered(lambda l: l.partner_id == partner)
+            self.assertEqual(orig_line.full_reconcile_id, rev_line.full_reconcile_id)
+            self._assert_no_cross_partner_partials(orig_line)
+
+    def test_reconcile_reversed_moves_edit_and_repost_multiple_partners(self):
+        """
+        a journal entry crediting several partners
+        on the same payable account is reversed (cancel=True, auto-reconciled
+        and auto-posted). The reversal is then reset to draft, the amount on
+        each partner's line is edited (simulating a partial reversal/refund),
+        and the move is reposted. Reconciliation must only match each
+        partner's own lines together: it must never create a partial
+        reconciliation between two different partners.
+        """
+        partners = self._get_partners()
+
+        move = self._create_posted_move_with_multiple_partners(partners)
+        reversed_move = move._reverse_moves(cancel=True)
+        self.assertEqual(reversed_move.state, 'posted')
+
+        reversed_move.button_draft()
+
+        reversed_payable_lines = reversed_move.line_ids.filtered(lambda x: (
+            x.account_id.reconcile or x.account_id.account_type in ('asset_cash', 'liability_credit_card')
+        ))
+        other_line = reversed_move.line_ids - reversed_payable_lines
+        # Edit each partner's debit down to 100 (simulating the user only
+        # wanting to "reverse" a partial amount for each partner) and
+        # rebalance the counterpart line so the move stays balanced.
+        for line in reversed_payable_lines:
+            line.with_context(check_move_validity=False).write({'debit': 100.0})
+        other_line.with_context(check_move_validity=False).write({'credit': 300.0})
+
+        reversed_move.action_post()
+        self.assertEqual(reversed_move.state, 'posted')
+
+        original_lines = move.line_ids.filtered(lambda x: (
+            x.account_id.reconcile or x.account_id.account_type in ('asset_cash', 'liability_credit_card')
+        ))
+
+        # Each partner's original line is now partially reconciled (-900 left)
+        # and each partner's edited reversal line is fully consumed (0 left),
+        # each one against its OWN partner - never against another partner's line.
+        self.assertRecordValues(original_lines, [
+            {'partner_id': partner.id, 'reconciled': False, 'amount_residual': -900.0}
+            for partner in partners
+        ])
+        self.assertRecordValues(reversed_payable_lines, [
+            {'partner_id': partner.id, 'debit': 100.0, 'credit': 0.0, 'reconciled': True, 'amount_residual': 0.0}
+            for partner in partners
+        ])
+
+        for partner in partners:
+            orig_line = original_lines.filtered(lambda l: l.partner_id == partner)
+            rev_line = reversed_payable_lines.filtered(lambda l: l.partner_id == partner)
+
+            # Every partial reconciliation touching this partner's lines must
+            # stay within the same partner on both sides.
+            self._assert_no_cross_partner_partials(orig_line | rev_line)
+
+    def test_reconcile_reversed_moves_remove_one_partner_before_repost(self):
+        """
+        When editing the draft reversal before reposting, removing one
+        partner's line entirely must leave that partner's original line
+        completely untouched (not reconciled with another partner).
+        """
+        partners = self._get_partners()
+        partner_c = partners[2]
+
+        move = self._create_posted_move_with_multiple_partners(partners)
+
+        reversed_move = move._reverse_moves(cancel=True)
+        reversed_move.button_draft()
+
+        reversed_payable_lines = reversed_move.line_ids.filtered(lambda x: (
+            x.account_id.reconcile or x.account_id.account_type in ('asset_cash', 'liability_credit_card')
+        ))
+        line_to_remove = reversed_payable_lines.filtered(lambda l: l.partner_id == partner_c)
+        other_line = reversed_move.line_ids - reversed_payable_lines
+
+        line_to_remove.with_context(check_move_validity=False).unlink()
+        other_line.with_context(check_move_validity=False).write({'credit': 2000.0})
+
+        reversed_move.action_post()
+
+        original_lines = move.line_ids.filtered(lambda x: (
+            x.account_id.reconcile or x.account_id.account_type in ('asset_cash', 'liability_credit_card')
+        ))
+        orig_line_a = original_lines.filtered(lambda l: l.partner_id == self.partner_a)
+        orig_line_b = original_lines.filtered(lambda l: l.partner_id == self.partner_b)
+
+        # partner_c's line was never reconciled since its reversal counterpart was removed,
+        # while partner_a and partner_b are still fully reconciled with their own lines only.
+        self.assertRecordValues(original_lines, [
+            {'partner_id': self.partner_a.id, 'reconciled': True, 'amount_residual': 0.0},
+            {'partner_id': self.partner_b.id, 'reconciled': True, 'amount_residual': 0.0},
+            {'partner_id': partner_c.id,      'reconciled': False, 'amount_residual': -1000.0},
+        ])
+
+        self._assert_no_cross_partner_partials(orig_line_a | orig_line_b)
+
+    def test_reconcile_foreign_currency_rounding_issue(self):
+        comp_curr = self.company_data['currency']
+        foreign_currency = self.env['res.currency'].create({
+            'name': "Bread",
+            'symbol': '🍞',
+            'rounding': 0.01,
+            'rate_ids': [
+                Command.create({'name': '2019-06-01', 'rate': 0.052972554919}),
+            ],
+        })
+
+        non_rec_pay_account = self.company_data['default_account_revenue'].copy()
+        non_rec_pay_account.reconcile = True
+        self.assertFalse(non_rec_pay_account.account_type in ('asset_receivable', 'liability_payable'))
+        rec_pay_account = self.company_data['default_account_receivable'].copy()
+        self.assertTrue(rec_pay_account.reconcile)
+        self.assertTrue(rec_pay_account.account_type in ('asset_receivable', 'liability_payable'))
+
+        # Check that the reconciliation works independently of
+        # - whether the foreign amount is debit or credit
+        # - the account type (payable / receivable)
+        for sign, reco_account in [
+            (-1, non_rec_pay_account),
+            (1, non_rec_pay_account),
+            (-1, rec_pay_account),
+            (1, rec_pay_account),
+        ]:
+            with self.subTest(sub_test_name=f'sign: {sign}, reco_account: {reco_account.name}'):
+                line_1 = self.create_line_for_reconciliation(
+                    balance=sign * 377554.0,
+                    amount_currency=sign * 20000.0,
+                    currency=foreign_currency,
+                    move_date='2019-06-01',
+                    account_1=reco_account,
+                )
+                line_2 = self.create_line_for_reconciliation(
+                    balance=-sign * 372239.38,
+                    amount_currency=-sign * 372239.38,
+                    currency=comp_curr,
+                    move_date='2019-06-01',
+                    account_1=reco_account,
+                )
+                line_3 = self.create_line_for_reconciliation(
+                    balance=-sign * 5314.62,
+                    amount_currency=-sign * 281.53,
+                    currency=foreign_currency,
+                    move_date='2019-06-01',
+                    account_1=reco_account,
+                )
+                amls = line_1 + line_2 + line_3
+                amls.reconcile()
+
+                full_reconcile = amls.full_reconcile_id
+                self.assertTrue(full_reconcile)
+                self.assertTrue(all(line.full_reconcile_id == full_reconcile for line in amls))
+                self.assertRecordValues(
+                    amls,
+                    [{'amount_residual': 0.0, 'amount_residual_currency': 0.0, 'reconciled': True}] * len(amls),
+                )
+
+                partials = self._get_partials(amls)
+                if sign == 1:
+                    expected_partials = [
+                        {
+                            'amount': 5314.62,
+                            'debit_amount_currency': 281.53,
+                            'credit_amount_currency': 281.53,
+                            'debit_move_id': line_1.id,
+                            'credit_move_id': line_3.id,
+                        },
+                        {
+                            'amount': 372239.38,
+                            'debit_amount_currency': 19718.47,
+                            'credit_amount_currency': 372239.38,
+                            'debit_move_id': line_1.id,
+                            'credit_move_id': line_2.id,
+                        },
+                    ]
+                else:
+                    expected_partials = [
+                        {
+                            'amount': 5314.62,
+                            'debit_amount_currency': 281.53,
+                            'credit_amount_currency': 281.53,
+                            'debit_move_id': line_3.id,
+                            'credit_move_id': line_1.id,
+                        },
+                        {
+                            'amount': 372239.38,
+                            'debit_amount_currency': 372239.38,
+                            'credit_amount_currency': 19718.47,
+                            'debit_move_id': line_2.id,
+                            'credit_move_id': line_1.id,
+                        },
+                    ]
+                self.assertRecordValues(partials.sorted('amount'), expected_partials)
+
+    def test_reconcile_partial_exchange_rounding_issue(self):
+        comp_curr = self.company_data['currency']
+        foreign_currency = self.env['res.currency'].create({
+            'name': "Bread",
+            'symbol': '🍞',
+            'rounding': 0.01,
+            'rate_ids': [
+                Command.create({'name': '2019-06-01', 'rate': 0.052972554919}),
+            ],
+        })
+
+        non_rec_pay_account = self.company_data['default_account_revenue'].copy()
+        non_rec_pay_account.reconcile = True
+        self.assertFalse(non_rec_pay_account.account_type in ('asset_receivable', 'liability_payable'))
+        rec_pay_account = self.company_data['default_account_receivable'].copy()
+        self.assertTrue(rec_pay_account.reconcile)
+        self.assertTrue(rec_pay_account.account_type in ('asset_receivable', 'liability_payable'))
+
+        # Check that the reconciliation works independently of
+        # - whether the foreign amount is debit or credit
+        # - the account type (payable / receivable)
+        for sign, reco_account in [
+            (-1, non_rec_pay_account),
+            (1, non_rec_pay_account),
+            (-1, rec_pay_account),
+            (1, rec_pay_account),
+        ]:
+            with self.subTest(sub_test_name=f'sign: {sign}, reco_account: {reco_account.name}'):
+                line_1 = self.create_line_for_reconciliation(
+                    balance=sign * 377554.0,
+                    amount_currency=sign * 20000.0,
+                    currency=foreign_currency,
+                    move_date='2019-06-01',
+                    account_1=reco_account,
+                )
+                line_2 = self.create_line_for_reconciliation(
+                    balance=-sign * 372239.38,
+                    amount_currency=-sign * 372239.38,
+                    currency=comp_curr,
+                    move_date='2019-06-01',
+                    account_1=reco_account,
+                )
+                amls = line_1 + line_2
+                amls.reconcile()
+
+                full_reconcile = amls.full_reconcile_id
+                self.assertFalse(full_reconcile)
+
+                partials = self._get_partials(amls)
+                if sign == 1:
+                    expected_partials = [
+                        {
+                            'amount': 372239.38,
+                            'debit_amount_currency': 19718.47,
+                            'credit_amount_currency': 372239.38,
+                            'debit_move_id': line_1.id,
+                            'credit_move_id': line_2.id,
+                        },
+                    ]
+                else:
+                    expected_partials = [
+                        {
+                            'amount': 372239.38,
+                            'debit_amount_currency': 372239.38,
+                            'credit_amount_currency': 19718.47,
+                            'debit_move_id': line_2.id,
+                            'credit_move_id': line_1.id,
+                        },
+                    ]
+                self.assertRecordValues(partials.sorted('amount'), expected_partials)
+
+    def test_full_reconcile_foreign_currency_rounding_difference_credit_larger(self):
+        # Full reconciliation between 2 lines with same currency + same amount currency
+        # If the balance is different, an exchange move should be reconciled with the
+        # line having the largest absolute balance
+
+        foreign_currency = self.env['res.currency'].create({
+            'name': "Bread",
+            'symbol': '🍞',
+            'rounding': 0.01,
+            'rate_ids': [
+                Command.create({'name': '2019-06-01', 'rate': 0.648587}),
+            ],
+        })
+
+        rec_pay_account = self.company_data['default_account_receivable'].copy()
+        self.assertTrue(rec_pay_account.reconcile)
+
+        line_1 = self.create_line_for_reconciliation(-44.41, -28.8, foreign_currency, '2019-06-01', rec_pay_account)
+        line_2 = self.create_line_for_reconciliation(44.4, 28.8, foreign_currency, '2019-06-01', rec_pay_account)
+        amls = line_1 + line_2
+        amls.reconcile()
+
+        full_reconcile = amls.full_reconcile_id
+        self.assertTrue(full_reconcile)
+
+        partials = self._get_partials(amls)
+        exchange_move = partials.exchange_move_id
+
+        self.assertRecordValues(exchange_move.line_ids, [
+            {
+                'debit': 0.01,
+                'credit': 0.0,
+                'amount_currency': 0.0,
+                'currency_id': foreign_currency.id,
+                'account_id': line_1.account_id.id,
+            },
+            {
+                'debit': 0.0,
+                'credit': 0.01,
+                'amount_currency': 0.0,
+                'currency_id': foreign_currency.id,
+                'account_id': self.exch_income_account.id,
+            },
+        ])
+        self.assertRecordValues(partials.sorted('amount'), [
+            {
+                'amount': 0.01,
+                'debit_amount_currency': 0.0,
+                'credit_amount_currency': 0.0,
+                'debit_move_id': exchange_move.line_ids.sorted('balance')[1].id,
+                'credit_move_id': line_1.id,
+            },
+            {
+                'amount': 44.40,
+                'debit_amount_currency': 28.8,
+                'credit_amount_currency': 28.8,
+                'debit_move_id': line_2.id,
+                'credit_move_id': line_1.id,
+            },
+        ])
+
+    def test_full_reconcile_foreign_currency_rounding_difference_debit_larger(self):
+        # Full reconciliation between 2 lines with same currency + same amount currency
+        # If the balance is different, an exchange move should be reconciled with the
+        # line having the largest absolute balance
+
+        foreign_currency = self.env['res.currency'].create({
+            'name': "Bread",
+            'symbol': '🍞',
+            'rounding': 0.01,
+            'rate_ids': [
+                Command.create({'name': '2019-06-01', 'rate': 0.648587}),
+            ],
+        })
+
+        rec_pay_account = self.company_data['default_account_receivable'].copy()
+        self.assertTrue(rec_pay_account.reconcile)
+
+        line_1 = self.create_line_for_reconciliation(-44.4, -28.8, foreign_currency, '2019-06-01', rec_pay_account)
+        line_2 = self.create_line_for_reconciliation(44.41, 28.8, foreign_currency, '2019-06-01', rec_pay_account)
+        amls = line_1 + line_2
+        amls.reconcile()
+
+        full_reconcile = amls.full_reconcile_id
+        self.assertTrue(full_reconcile)
+
+        partials = self._get_partials(amls)
+        exchange_move = partials.exchange_move_id
+
+        self.assertRecordValues(exchange_move.line_ids, [
+            {
+                'debit': 0.0,
+                'credit': 0.01,
+                'amount_currency': 0.0,
+                'currency_id': foreign_currency.id,
+                'account_id': line_2.account_id.id,
+            },
+            {
+                'debit': 0.01,
+                'credit': 0.0,
+                'amount_currency': 0.0,
+                'currency_id': foreign_currency.id,
+                'account_id': self.exch_expense_account.id,
+            },
+        ])
+        self.assertRecordValues(partials.sorted('amount'), [
+            {
+                'amount': 0.01,
+                'debit_amount_currency': 0.0,
+                'credit_amount_currency': 0.0,
+                'debit_move_id': line_2.id,
+                'credit_move_id': exchange_move.line_ids.sorted('balance')[0].id,
+            },
+            {
+                'amount': 44.40,
+                'debit_amount_currency': 28.8,
+                'credit_amount_currency': 28.8,
+                'debit_move_id': line_2.id,
+                'credit_move_id': line_1.id,
+            },
+        ])
+
     def test_reconcile_special_mexican_workflow_1(self):
         comp_curr = self.company_data['currency']
         foreign_curr = self.env['res.currency'].create({
@@ -2608,12 +3085,6 @@ class TestAccountMoveReconcile(AccountTestInvoicingCommon):
         self.assertTrue(invoice.payment_state in ('in_payment', 'paid'))
 
     def test_reconcile_plan(self):
-        @contextmanager
-        def rollback():
-            savepoint = self.cr.savepoint()
-            yield
-            savepoint.rollback()
-
         comp_curr = self.company_data['currency']
 
         line_1 = self.create_line_for_reconciliation(600.0, 600.0, comp_curr, '2017-01-01')
@@ -2622,12 +3093,12 @@ class TestAccountMoveReconcile(AccountTestInvoicingCommon):
         line_5 = self.create_line_for_reconciliation(-700.0, -700.0, comp_curr, '2017-01-04')
         line_4 = self.create_line_for_reconciliation(-500.0, -500.0, comp_curr, '2017-01-05')
 
-        with rollback():
+        with closing(self.cr.savepoint()):
             # 5 batches of 1 aml. This won't reconcile anything.
             self.env['account.move.line']._reconcile_plan([line_1, line_2, line_3, line_4, line_5])
             self.assertFalse(self._get_partials(line_1 + line_2 + line_3 + line_4 + line_5))
 
-        with rollback():
+        with closing(self.cr.savepoint()):
             # one batch of 5 amls.
             self.env['account.move.line']._reconcile_plan([line_1 + line_2 + line_3 + line_4 + line_5])
             self.assertRecordValues(
@@ -2640,7 +3111,7 @@ class TestAccountMoveReconcile(AccountTestInvoicingCommon):
                 ],
             )
 
-        with rollback():
+        with closing(self.cr.savepoint()):
             # Reconcile line_3 + line_5 and line_1 + line_4. line_2 is alone so will not be reconciled.
             self.env['account.move.line']._reconcile_plan([line_3 + line_5, line_1 + line_4, line_2])
             self.assertRecordValues(
@@ -2651,7 +3122,7 @@ class TestAccountMoveReconcile(AccountTestInvoicingCommon):
                 ],
             )
 
-        with rollback():
+        with closing(self.cr.savepoint()):
             # Reconcile line_3 + line_5 first, then line_1 + line_4, then the remaining amls with line_2.
             self.env['account.move.line']._reconcile_plan([[line_3 + line_5, line_1 + line_4, line_2]])
             self.assertRecordValues(
@@ -2663,7 +3134,7 @@ class TestAccountMoveReconcile(AccountTestInvoicingCommon):
                 ],
             )
 
-        with rollback():
+        with closing(self.cr.savepoint()):
             # Same as the previous test but with a lot of sub-plan to test the result is the same.
             self.env['account.move.line']._reconcile_plan([[[line_3 + line_5], [[line_1 + line_4], line_2]]])
             self.assertRecordValues(
@@ -4504,6 +4975,11 @@ class TestAccountMoveReconcile(AccountTestInvoicingCommon):
             ]
         )
 
+        self.assertEqual(
+            invoice.line_ids.filtered(lambda x: x.account_id.account_type == 'asset_receivable').full_reconcile_id.exchange_move_id.journal_id.id,
+            self.env.company.tax_cash_basis_journal_id.id,
+        )
+
         self.assertTrue(
             invoice.line_ids.filtered(lambda x: x.account_id == self.cash_basis_transfer_account).full_reconcile_id,
             "The cash basis transition account line of the invoice should be fully reconciled with the CABA moves and the adjustment."
@@ -5223,3 +5699,23 @@ class TestAccountMoveReconcile(AccountTestInvoicingCommon):
             },
         ]
         self.assertRecordValues(caba_move.line_ids.sorted('id').sorted('sequence'), expected_caba_move_line_values)
+
+    def test_reconciliation_currency_exchange_matching_number(self):
+        """
+        Test that reconciliation assigns the same matching number to
+        invoice, payment, and currency exchange lines when those lines
+        are directly reconciled (in the case of an import, for instance).
+        """
+        currency_chf = self.env.ref('base.CHF')
+
+        account_receivable = self.company_data['default_account_receivable']
+        invoice_line = self.create_line_for_reconciliation(1000.0, 1000.0, currency_chf, '2025-01-01', account_receivable)
+        payment_line = self.create_line_for_reconciliation(-500.0, -1000.0, currency_chf, '2025-02-01')
+        currency_exchange_line = self.create_line_for_reconciliation(-500.0, -0.0, currency_chf, '2025-02-01', account_receivable)
+
+        lines = invoice_line + payment_line + currency_exchange_line
+        lines.with_context(no_exchange_difference=True, no_exchange_difference_no_recursive=True).reconcile()
+
+        self.assertEqual(invoice_line.matching_number, payment_line.matching_number)
+        self.assertEqual(payment_line.matching_number, currency_exchange_line.matching_number)
+        self.assertEqual(currency_exchange_line.amount_residual, 0)

@@ -24,6 +24,7 @@ class TestEventNotifications(TransactionCase, MailCase, CronMixinCase):
         cls.user = new_test_user(cls.env, 'xav', email='em@il.com', notification_type='inbox')
         cls.partner = cls.user.partner_id
 
+    @freeze_time('2018')  # class event has hardcoded dates
     def test_message_invite(self):
         with self.assertSinglePostNotifications([{'partner': self.partner, 'type': 'inbox'}], {
             'message_type': 'user_notification',
@@ -118,6 +119,7 @@ class TestEventNotifications(TransactionCase, MailCase, CronMixinCase):
         with self.assertNoNotifications():
             self.event.start_date += relativedelta(days=-1)
 
+    @freeze_time('2018')  # class event has hardcoded dates
     def test_message_add_and_date_changed(self):
         self.event.partner_ids -= self.partner
         with self.assertSinglePostNotifications([{'partner': self.partner, 'type': 'inbox'}], {
@@ -424,3 +426,113 @@ class TestEventNotifications(TransactionCase, MailCase, CronMixinCase):
         with freeze_time('2023-11-15 16:00:00'):
             self.assertEqual(len(search_event()), 3)
         events.unlink()
+
+    def test_recurring_meeting_reminder_notification(self):
+        alarm = self.env['calendar.alarm'].create({
+            'name': 'Alarm',
+            'alarm_type': 'notification',
+            'interval': 'minutes',
+            'duration': 30,
+        })
+
+        self.event._apply_recurrence_values({
+            'interval': 2,
+            'rrule_type': 'weekly',
+            'tue': True,
+            'count': 2,
+        })
+
+        now = fields.Datetime.now()
+        with patch.object(fields.Datetime, 'now', lambda: now):
+            with self.assertBus([(self.env.cr.dbname, 'res.partner', self.partner.id)], [
+                {
+                    "type": "calendar.alarm",
+                    "payload": [{
+                        "alarm_id": alarm.id,
+                        "event_id": self.event.id,
+                        "title": "Doom's day",
+                        "message": self.event.display_time,
+                        "timer": 20 * 60,
+                        "notify_at": fields.Datetime.to_string(now + relativedelta(minutes=20)),
+                    }],
+                },
+            ]):
+                self.event.with_context(no_mail_to_attendees=True).write({
+                    'start': now + relativedelta(minutes=50),
+                    'stop': now + relativedelta(minutes=55),
+                    'partner_ids': [(4, self.partner.id)],
+                    'alarm_ids': [(4, alarm.id)]
+                })
+
+    def test_get_next_potential_limit_alarm(self):
+        """
+            Test that the next potential limit alarm is correctly computed for notification alarms.
+        """
+        now = fields.Datetime.now()
+        start = now - relativedelta(days=1)
+        while start.weekday() > 4:
+            start -= relativedelta(days=1)
+        stop = start + relativedelta(hours=1)
+        next_month = now + relativedelta(days=30)
+        weekday_flags = ['mon', 'tue', 'wed', 'thu', 'fri']
+        weekday_flag = weekday_flags[start.weekday()]
+        weekday_dict = {flag: False for flag in weekday_flags}
+        weekday_dict[weekday_flag] = True
+
+        partner = self.user.partner_id
+        # until_date event first alarm
+        alarm = self.env['calendar.alarm'].create({
+            'name': 'Alarm',
+            'alarm_type': 'notification',
+            'interval': 'minutes',
+            'duration': 15,
+        })
+
+        event_vals = {
+            'start': start,
+            'stop': stop,
+            'name': 'Weekly Sales Meeting',
+            'alarm_ids': [[6, 0, [alarm.id]]],
+            'partner_ids': [(4, self.partner.id)],
+        }
+        self.event.write(event_vals)
+        self.event._apply_recurrence_values({
+            'interval': 1,
+            'rrule_type': 'weekly',
+            'end_type': 'end_date',
+            'until': next_month.date().isoformat(),
+            **weekday_dict,
+        })
+        events = self.env['calendar.event'].search([('name', '=', 'Weekly Sales Meeting')])
+        self.env.flush_all()
+        result = self.env['calendar.alarm_manager']._get_next_potential_limit_alarm('notification', partners=partner)
+        for alarm_data in result.values():
+            first_alarm = alarm_data.get('first_alarm')
+            self.assertLess(now, first_alarm)
+        events.unlink()
+
+        # count event last alarm
+        recurrence_count = 5
+        start = now - relativedelta(days=1)
+        stop = start + relativedelta(hours=1)
+        event_vals = {
+            'start': start,
+            'stop': stop,
+            'name': 'Daily Sales Meeting',
+            'alarm_ids': [[6, 0, [alarm.id]]],
+            'partner_ids': [(4, self.partner.id)],
+        }
+        self.event = self.env['calendar.event'].create(event_vals)
+        self.event._apply_recurrence_values({
+            'interval': 1,
+            'rrule_type': 'daily',
+            'end_type': 'count',
+            'count': recurrence_count
+        })
+        self.env.flush_all()
+        result = self.env['calendar.alarm_manager']._get_next_potential_limit_alarm('notification', partners=partner)
+        expected_alarms = sorted([stop + relativedelta(days=offset) - relativedelta(minutes=15) for offset in range(1, recurrence_count)])
+        actual_alarms = sorted([data.get('last_alarm') for data in result.values()])
+
+        for expected, actual in zip(expected_alarms, actual_alarms):
+            self.assertEqual(actual, expected)

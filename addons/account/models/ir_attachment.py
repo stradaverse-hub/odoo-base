@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 from odoo import api, models
 from odoo.tools.pdf import OdooPdfFileReader, PdfReadError
+from odoo.tools.mimetypes import guess_mimetype
 
 from lxml import etree
 from struct import error as StructError
@@ -9,6 +10,18 @@ import logging
 import zipfile
 
 _logger = logging.getLogger(__name__)
+
+# -------------------------------------------------------------------------
+# SUPPORTED FILE TYPES FOR IMPORT
+# -------------------------------------------------------------------------
+SUPPORTED_FILE_TYPES = {
+    'application/pdf': '.pdf',
+    'application/vnd.oasis.opendocument.spreadsheet': '.ods',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx',
+    'image/jpeg': '.jpeg',
+    'image/png': '.png',
+    'text/csv': '.csv',
+}
 
 
 class IrAttachment(models.Model):
@@ -31,7 +44,7 @@ class IrAttachment(models.Model):
         :returns:           A list with a dictionary.
         """
         try:
-            xml_tree = etree.fromstring(content)
+            xml_tree = etree.fromstring(content, parser=etree.XMLParser(remove_comments=True, resolve_entities=False))
         except Exception as e:
             _logger.info('Error when reading the xml file "%s": %s', filename, e)
             return []
@@ -47,6 +60,34 @@ class IrAttachment(models.Model):
                 'type': 'xml',
             })
         return to_process
+
+    def _extract_additional_documents(self, xml_tree):
+        """Helper to extract all additional documents defined in the xml tree
+        """
+        file_data = []
+        additional_docs = xml_tree.findall('./{*}AdditionalDocumentReference')
+        for document in additional_docs:
+            attachment_name = document.find('{*}ID')
+            attachment_data = document.find('{*}Attachment/{*}EmbeddedDocumentBinaryObject')
+            if attachment_name is not None and attachment_data is not None:
+                mimetype = attachment_data.attrib.get('mimeCode')
+                if not (extension := SUPPORTED_FILE_TYPES.get(mimetype)) or not (text := ((attachment_data.text or '').strip())):
+                    continue
+                text += '=' * (len(text) % 3)  # Fix incorrect padding
+
+                # Normalize the name of the file : some e-fff emitters put the full path of the file
+                # (Windows or Linux style) and/or the name of the xml instead of the pdf.
+                # Get only the filename with the right extension.
+                name = (attachment_name.text or 'invoice').split('\\')[-1].split('/')[-1].split('.')[0] + extension
+                file_data.append({
+                    'name': name,
+                    'res_id': self.res_id,
+                    'res_model': self.res_model,
+                    'datas': text,
+                    'type': 'binary',
+                    'mimetype': mimetype,
+                })
+        return file_data
 
     def _decode_edi_pdf(self, filename, content):
         """Decodes a pdf and unwrap sub-attachment into a list of dictionary each representing an attachment.
@@ -116,7 +157,7 @@ class IrAttachment(models.Model):
             # XML attachments received by mail have a 'text/plain' mimetype (cfr. context key:
             # 'attachments_mime_plainxml'). Therefore, if content start with '<?xml', or if the filename ends with
             # '.xml', it is considered as XML.
-            is_text_plain_xml = 'text/plain' in attachment.mimetype and (attachment.raw and attachment.raw.startswith(b'<?xml') or attachment.name.endswith('.xml'))
+            is_text_plain_xml = 'text/plain' in attachment.mimetype and (guess_mimetype(attachment.raw).endswith('/xml') or attachment.name.endswith('.xml'))
             return attachment.mimetype.endswith('/xml') or is_text_plain_xml
 
         return [
@@ -157,6 +198,7 @@ class IrAttachment(models.Model):
             for supported_format in supported_formats:
                 if supported_format['check'](attachment):
                     to_process += supported_format['decoder'](attachment.name, attachment.raw)
+                    break
 
         to_process.sort(key=lambda x: x['sort_weight'])
 

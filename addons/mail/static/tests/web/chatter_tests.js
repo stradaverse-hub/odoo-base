@@ -6,6 +6,7 @@ import { DELAY_FOR_SPINNER } from "@mail/core/web/chatter";
 import { patchUiSize, SIZES } from "@mail/../tests/helpers/patch_ui_size";
 import { start } from "@mail/../tests/helpers/test_utils";
 
+import { makeServerError } from "@web/../tests/helpers/mock_server";
 import {
     getFixture,
     makeDeferred,
@@ -13,6 +14,7 @@ import {
     triggerHotkey,
 } from "@web/../tests/helpers/utils";
 import {
+    assertSteps,
     click,
     contains,
     createFile,
@@ -20,6 +22,7 @@ import {
     dropFiles,
     insertText,
     scroll,
+    step,
 } from "@web/../tests/utils";
 
 QUnit.module("chatter");
@@ -86,6 +89,30 @@ QUnit.test("can post a message on a record thread", async (assert) => {
     assert.verifySteps(["/mail/message/post"]);
 });
 
+QUnit.test("composer stays usable when posting a message fails", async () => {
+    const pyEnv = await startServer();
+    const partnerId = pyEnv["res.partner"].create({ name: "John Doe" });
+    const postDef = makeDeferred();
+    const { openFormView } = await start({
+        async mockRPC(route) {
+            if (route === "/mail/message/post") {
+                step(route);
+                await postDef;
+                throw makeServerError({ description: "Posting failed" });
+            }
+        },
+    });
+    openFormView("res.partner", partnerId);
+    await click("button", { text: "Send message" });
+    await insertText(".o-mail-Composer-input", "hey");
+    await click(".o-mail-Composer button:enabled", { text: "Send" });
+    await contains(".o-mail-Composer-input[readonly]", { value: "hey" });
+    await assertSteps(["/mail/message/post"]);
+    postDef.resolve();
+    await contains(".o-mail-Composer-input:not([readonly])", { value: "hey" });
+    await contains(".o-mail-Composer button:enabled", { text: "Send" });
+});
+
 QUnit.test("can post a note on a record thread", async (assert) => {
     const pyEnv = await startServer();
     const partnerId = pyEnv["res.partner"].create({ name: "John Doe" });
@@ -126,6 +153,40 @@ QUnit.test("can post a note on a record thread", async (assert) => {
     await click(".o-mail-Composer button:enabled", { text: "Log" });
     await contains(".o-mail-Message");
     assert.verifySteps(["/mail/message/post"]);
+});
+
+QUnit.test("post with post_refresh keeps the changes of an invalid record", async () => {
+    const pyEnv = await startServer();
+    const partnerId = pyEnv["res.partner"].create({ name: "John Doe" });
+    const views = {
+        "res.partner,false,form": `
+            <form>
+                <sheet>
+                    <field name="name" required="1"/>
+                </sheet>
+                <div class="oe_chatter">
+                    <field name="message_ids" options="{'post_refresh': 'recipients'}"/>
+                </div>
+            </form>`,
+    };
+    const { openFormView } = await start({
+        serverData: { views },
+        mockRPC(route, args) {
+            if (route === "/mail/message/post" || args.method === "web_read") {
+                step(args.method ?? route);
+            }
+        },
+    });
+    await openFormView("res.partner", partnerId);
+    await assertSteps(["web_read"]);
+    await insertText(".o_field_widget[name=name] input", "", { replace: true });
+    await click("button", { text: "Log note" });
+    await insertText(".o-mail-Composer-input", "hey");
+    await click(".o-mail-Composer button:enabled", { text: "Log" });
+    await contains(".o-mail-Message");
+    await contains(".o_notification", { text: "Invalid fields: Name" });
+    await contains(".o_field_invalid[name=name] input", { value: "" });
+    await assertSteps(["/mail/message/post"]);
 });
 
 QUnit.test("No attachment loading spinner when creating records", async () => {

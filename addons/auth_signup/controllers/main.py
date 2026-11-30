@@ -41,6 +41,9 @@ class AuthSignupHome(Home):
 
         if 'error' not in qcontext and request.httprequest.method == 'POST':
             try:
+                if not request.env['ir.http']._verify_request_recaptcha_token('signup'):
+                    raise UserError(_("Suspicious activity detected by Google reCaptcha."))
+
                 self.do_signup(qcontext)
 
                 # Set user to public if they were not signed in by do_signup
@@ -86,6 +89,8 @@ class AuthSignupHome(Home):
 
         if 'error' not in qcontext and request.httprequest.method == 'POST':
             try:
+                if not request.env['ir.http']._verify_request_recaptcha_token('password_reset'):
+                    raise UserError(_("Suspicious activity detected by Google reCaptcha."))
                 if qcontext.get('token'):
                     self.do_signup(qcontext)
                     return self.web_login(*args, **kw)
@@ -166,6 +171,15 @@ class AuthSignupHome(Home):
         pre_uid = request.session.authenticate(request.db, login, password)
         if not pre_uid:
             raise SignupError(_('Authentication Failed.'))
+
+    @http.route(["/.well-known/change-password"], type="http", auth="public", methods=["GET"])
+    def well_known_change_password(self):
+        """Redirect to the password reset form.
+
+        Implements the Change Password URL specification:
+        https://wicg.github.io/change-password-url/
+        """
+        return request.redirect("/web/reset_password")
 
 class AuthBaseSetup(BaseSetup):
     @http.route()

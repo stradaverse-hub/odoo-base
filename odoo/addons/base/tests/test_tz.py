@@ -12,7 +12,7 @@ _logger = logging.getLogger(__name__)
 class TestTZ(TransactionCase):
 
     def test_tz_legacy(self):
-        d = datetime.datetime(1969, 7, 16)
+        d = datetime.datetime(2014, 7, 21)
         # See https://en.wikipedia.org/wiki/List_of_tz_database_time_zones
         def assertTZEqual(tz1, tz2):
             self.assertEqual(tz1.localize(d).strftime('%z'), tz2.localize(d).strftime('%z'))
@@ -61,4 +61,7 @@ class TestTZ(TransactionCase):
         self.env.cr.execute("""UPDATE res_partner set tz='US/Eastern' WHERE id=%s""", (partner.id,))
         partner.invalidate_recordset()
         self.assertEqual(partner.tz, 'US/Eastern')  # tz was update despite selection not existing, but data was not migrated
-        self.assertEqual(partner.tz_offset, '-0400', "We don't expect pytz.timezone to fail if the timezone diseapeared when chaging os version")
+        # comparing with 'America/New_York' see tools/_monkeypatches_pytz.py for mapping
+        expected_offset = datetime.datetime.now(pytz.timezone('America/New_York')).strftime('%z')
+        # offest will be -0400 in summer, -0500 in winter
+        self.assertEqual(partner.tz_offset, expected_offset, "We don't expect pytz.timezone to fail if the timezone diseapeared when chaging os version")

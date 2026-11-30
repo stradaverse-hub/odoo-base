@@ -62,6 +62,24 @@ export class MassMailingHtmlField extends HtmlField {
             },
             dropImageAsAttachment: false,
             useResponsiveFontSizes: false,
+            validateUrl: (url) =>
+                new Promise((resolve) => {
+                    const image = new Image();
+                    image.onload = () => {
+                        try {
+                            const canvas = document.createElement("canvas");
+                            canvas.width = image.naturalWidth || 1;
+                            canvas.height = image.naturalHeight || 1;
+                            canvas.getContext("2d").drawImage(image, 0, 0);
+                            canvas.toDataURL(); // throws SecurityError if tainted
+                            resolve(true);
+                        } catch {
+                            resolve(false);
+                        }
+                    };
+                    image.onerror = () => resolve(false);
+                    image.src = url;
+                }),
             ...this.props.wysiwygOptions,
         };
     }
@@ -113,7 +131,11 @@ export class MassMailingHtmlField extends HtmlField {
             const $editable = this.wysiwyg.getEditable();
             this.wysiwyg.odooEditor.historyPauseSteps();
             await this.wysiwyg.cleanForSave();
-            await super.commitChanges(...args);
+            if (args.length) {
+                await super.commitChanges({ ...args[0], urgent: true });
+            } else {
+                await super.commitChanges({ urgent: true });
+            }
 
             const $editorEnable = $editable.closest('.editor_enable');
             $editorEnable.removeClass('editor_enable');
@@ -250,7 +272,7 @@ export class MassMailingHtmlField extends HtmlField {
             this.wysiwyg.odooEditor.observerActive();
 
             if ($codeview.hasClass('d-none')) {
-                this.wysiwyg.setValue(this._getCodeViewValue($codeview[0]));
+                this.wysiwyg.setValue(this._getCodeViewValue($codeview[0]), false);
                 this.wysiwyg.odooEditor.sanitize();
                 this.wysiwyg.odooEditor.historyStep(true);
             } else {
@@ -639,6 +661,30 @@ export class MassMailingHtmlField extends HtmlField {
             this.props.record.data[this.props.name] = this.props.record.data.body_html;
         }
         await super._setupReadonlyIframe();
+
+        const iframeTarget = this.sandboxedPreview
+            ? this.iframeRef.el.contentDocument.documentElement
+            : this.iframeRef.el.contentDocument.querySelector("#iframe_target");
+        this._fixInlineDynamicPlaceholders(iframeTarget);
+    }
+    _fixInlineDynamicPlaceholders(iframe) {
+        // Add data-oe-t-inline attribute to t elements whose contents are inline
+        const checkAllInline = (el) =>
+            [...el.children].every((child) => {
+                if (child.tagName === "T") {
+                    return checkAllInline(child);
+                } else {
+                    return (
+                        child.nodeType !== Node.ELEMENT_NODE ||
+                        iframe.contentWindow.getComputedStyle(child).display === "inline"
+                    );
+                }
+            });
+        for (const tElement of iframe.querySelectorAll("t")) {
+            if (checkAllInline(tElement)) {
+                tElement.setAttribute("data-oe-t-inline", "true");
+            }
+        }
     }
     async _lazyloadWysiwyg() {
         await super._lazyloadWysiwyg(...arguments);

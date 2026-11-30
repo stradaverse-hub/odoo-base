@@ -168,6 +168,9 @@ patch(MockServer.prototype, {
         if (route === "/mail/rtc/channel/leave_call") {
             return this._mockRouteMailRtcChannelLeaveCall(args.channel_id);
         }
+        if (route === "/mail/rtc/session/notify_call_members") {
+            return true;
+        }
         if (route === "/mail/rtc/session/update_and_broadcast") {
             return this._mockRouteMailRtcSessionUpdateAndBroadcast(args.session_id, args.values);
         }
@@ -616,10 +619,13 @@ patch(MockServer.prototype, {
         const [session] = this.pyEnv["discuss.channel.rtc.session"].searchRead([
             ["id", "=", session_id],
         ]);
+        if (!session) {
+            return;
+        }
         const [currentChannelMember] = this.pyEnv["discuss.channel.member"].searchRead([
             ["id", "=", session.channel_member_id[0]],
         ]);
-        if (session && currentChannelMember.partner_id[0] === this.pyEnv.currentPartnerId) {
+        if (currentChannelMember.partner_id[0] === this.pyEnv.currentPartnerId) {
             this._mockDiscussChannelRtcSession__updateAndBroadcast(session.id, values);
         }
     },

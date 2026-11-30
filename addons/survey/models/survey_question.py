@@ -472,19 +472,44 @@ class SurveyQuestion(models.Model):
         return {}
 
     def _validate_choice(self, answer, comment):
-        # Empty comment
-        if not self.survey_id.users_can_go_back \
-                and self.constr_mandatory \
-                and not answer \
-                and not (self.comments_allowed and self.comment_count_as_answer and comment):
+        """ Validates choice-based questions.
+        - Checks that mandatory questions have at least one answer.
+        - For 'simple_choice', ensures that exactly one answer is provided.
+        """
+        answers = answer if isinstance(answer, list) else ([answer] if answer else [])
+
+        valid_answers_count = len(answers)
+        if comment and self.comment_count_as_answer:
+            valid_answers_count += 1
+
+        if valid_answers_count == 0 and self.constr_mandatory and not self.survey_id.users_can_go_back:
             return {self.id: self.constr_error_msg or _('This question requires an answer.')}
+
+        if valid_answers_count > 1 and self.question_type == 'simple_choice':
+            return {self.id: _('For this question, you can only select one answer.')}
+
+        if not self._are_valid_answers(answers, self.suggested_answer_ids):
+            return {self.id: _('The answer you entered is not valid.')}
+
         return {}
 
     def _validate_matrix(self, answers):
         # Validate that each line has been answered
         if self.constr_mandatory and len(self.matrix_row_ids) != len(answers):
             return {self.id: self.constr_error_msg or _('This question requires an answer.')}
+        if not self._are_valid_answers(answers, self.matrix_row_ids) or any(
+                not self._are_valid_answers(row_answers, self.suggested_answer_ids)
+                for row_answers in answers.values()):
+            return {self.id: _('The answer you entered is not valid.')}
         return {}
+
+    def _are_valid_answers(self, answer_ids, question_answers):
+        try:
+            answer_ids = [int(answer_id) for answer_id in answer_ids]
+            unique_ids = set(answer_ids)
+            return len(unique_ids) == len(answer_ids) and unique_ids <= set(question_answers.ids)
+        except (TypeError, ValueError):
+            return False
 
     def _index(self):
         """We would normally just use the 'sequence' field of questions BUT, if the pages and questions are
@@ -566,7 +591,8 @@ class SurveyQuestion(models.Model):
         table_data = [{
             'value': _('Other (see comments)') if not sug_answer else sug_answer.value,
             'suggested_answer': sug_answer,
-            'count': count_data[sug_answer]
+            'count': count_data[sug_answer],
+            'count_text': _("%s Votes", count_data[sug_answer]),
             }
             for sug_answer in suggested_answers]
         graph_data = [{

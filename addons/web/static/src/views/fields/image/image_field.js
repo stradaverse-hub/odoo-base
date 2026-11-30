@@ -1,6 +1,12 @@
 /** @odoo-module **/
 
-import { isMobileOS } from "@web/core/browser/feature_detection";
+import {
+    isAndroid,
+    isAndroidApp,
+    isBrowserFirefox,
+    isBrowserSafari,
+    isMobileOS,
+} from "@web/core/browser/feature_detection";
 import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
@@ -9,7 +15,7 @@ import { isBinarySize } from "@web/core/utils/binary";
 import { FileUploader } from "../file_handler";
 import { standardFieldProps } from "../standard_field_props";
 
-import { Component, useState } from "@odoo/owl";
+import { Component, useState, onWillRender } from "@odoo/owl";
 const { DateTime } = luxon;
 
 export const fileTypeMagicWordMap = {
@@ -20,6 +26,9 @@ export const fileTypeMagicWordMap = {
     U: "webp",
 };
 const placeholder = "/web/static/img/placeholder.png";
+// invalid mimetype used to force the browsers based on Chromium to suggest the "Camera"
+// option, see the acceptedFileExtensions getter
+const cameraHintMimetype = "dummy/allowAndroidCamera";
 
 /**
  * Formats a value to be injected in the image's url in order for that url
@@ -64,9 +73,46 @@ export class ImageField extends Component {
             isValid: true,
         });
         this.lastURL = undefined;
+
+        if (this.props.record.fields[this.props.name].related) {
+            this.lastUpdate = DateTime.now();
+            let key = this.props.record.data[this.props.name];
+            onWillRender(() => {
+                const nextKey = this.props.record.data[this.props.name];
+                if (key !== nextKey) {
+                    this.lastUpdate = DateTime.now();
+                }
+
+                key = nextKey;
+            });
+        }
+    }
+
+    /**
+     * Since Android 14, Chromium sends a file input accepting only images straight to the photo
+     * picker, which has no "Camera" entry, so the user cannot take a photo anymore. Appending a
+     * mimetype which is not an image is enough to get the generic chooser, and its camera, back.
+     *
+     * The workaround is limited to the browsers needing it: it is an Android issue, the native app
+     * builds its own file chooser out of the accept attribute, and Firefox and Safari are not
+     * based on Chromium.
+     *
+     * @returns {string} the accepted file extensions of the file uploader
+     */
+    get acceptedFileExtensions() {
+        const acceptedFileExtensions = this.props.acceptedFileExtensions;
+        if (!isAndroid() || isAndroidApp() || isBrowserFirefox() || isBrowserSafari()) {
+            return acceptedFileExtensions;
+        }
+        return acceptedFileExtensions
+            ? `${acceptedFileExtensions},${cameraHintMimetype}`
+            : cameraHintMimetype;
     }
 
     get rawCacheKey() {
+        if (this.props.record.fields[this.props.name].related) {
+            return this.lastUpdate;
+        }
         return this.props.record.data.write_date;
     }
 
@@ -142,7 +188,7 @@ export class ImageField extends Component {
                 canvas.width = image.width * ratio;
                 canvas.height = image.height * ratio;
                 const ctx = canvas.getContext("2d");
-                ctx.fillStyle = "rgb(255, 255, 255)";
+                ctx.fillStyle = "transparent";
                 ctx.fillRect(0, 0, canvas.width, canvas.height);
                 ctx.drawImage(
                     image,
@@ -171,6 +217,7 @@ export class ImageField extends Component {
                     ],
                 ]);
                 referenceId = referenceId || resizedId; // Keep track of original.
+                // Converted to JPEG for use in PDF files, alpha values will default to white
                 await this.orm.call("ir.attachment", "create_unique", [
                     [
                         {
@@ -189,9 +236,6 @@ export class ImageField extends Component {
     }
     onLoadFailed() {
         this.state.isValid = false;
-        this.notification.add(_t("Could not display the selected image"), {
-            type: "danger",
-        });
     }
 }
 

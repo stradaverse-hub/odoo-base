@@ -309,6 +309,9 @@ export class ChatBotService {
         this.chatbot = _chatbot ? new Chatbot(_chatbot) : undefined;
         if (this.livechatService.state !== SESSION_STATE.PERSISTED) {
             // We need to repost the welcome steps as they were not saved.
+            if (this.livechatService.rule?.chatbot?.scriptId === this.chatbot.scriptId) {
+                this.chatbot = new Chatbot(this.livechatService.rule.chatbot);
+            }
             this.chatbot.welcomeStepIndex = 0;
             this.currentStep = null;
         }
@@ -394,7 +397,7 @@ export class ChatBotService {
             return "";
         }
         if (this.completed) {
-            return _t("Conversation ended...");
+            return _t("This conversation has ended.");
         }
         switch (this.currentStep?.type) {
             case "question_selection":
@@ -412,7 +415,7 @@ export class ChatBotService {
     }
 
     get isRestoringSavedState() {
-        return this.savedState?._chatbotCurrentStep.id > this.currentStep?.id;
+        return this.savedState?._chatbotCurrentStep.sequence > this.currentStep?.sequence;
     }
 }
 

@@ -47,7 +47,7 @@ def _get_upgrade_test_modules(module):
 
         upg = importlib.import_module(module_name)
         for path in map(Path, upg.__path__):
-            for test in path.glob("tests/test_*.py"):
+            for test in sorted(path.glob("tests/test_*.py")):
                 spec = importlib.util.spec_from_file_location(f"{upg.__name__}.tests.{test.stem}", test)
                 if not spec:
                     continue
@@ -76,17 +76,17 @@ def make_suite(module_names, position='at_install'):
     return OdooSuite(sorted(tests, key=lambda t: t.test_sequence))
 
 
-def run_suite(suite, module_name=None):
+def run_suite(suite, module_name=None, global_report=None):
     # avoid dependency hell
     from ..modules import module
-    module.current_test = module_name
+    module.current_test = True
     threading.current_thread().testing = True
 
-    results = OdooTestResult()
+    results = OdooTestResult(global_report=global_report)
     suite(results)
 
     threading.current_thread().testing = False
-    module.current_test = None
+    module.current_test = False
     return results
 
 

@@ -3,7 +3,7 @@
 import { _t } from "@web/core/l10n/translation";
 import { PaymentScreen } from "@point_of_sale/app/screens/payment_screen/payment_screen";
 import { patch } from "@web/core/utils/patch";
-import { PosLoyaltyCard } from "@pos_loyalty/overrides/models/loyalty";
+import { PosLoyaltyCard, updateRewardsMutex } from "@pos_loyalty/overrides/models/loyalty";
 import { ErrorPopup } from "@point_of_sale/app/errors/popups/error_popup";
 
 patch(PaymentScreen.prototype, {
@@ -78,6 +78,8 @@ patch(PaymentScreen.prototype, {
      * @override
      */
     async _postPushOrderResolve(order, server_ids) {
+        // Ensure the pending rewards recompute has settled so `couponPointChanges` is up to date.
+        await updateRewardsMutex.getUnlockedDef();
         // Compile data for our function
         const { program_by_id, reward_by_id, couponCache } = this.pos;
         const rewardLines = order._get_reward_lines();
@@ -90,7 +92,9 @@ patch(PaymentScreen.prototype, {
             if (program.is_nominative && partner) {
                 agg[pe.coupon_id].partner_id = partner.id;
             }
-            agg[pe.coupon_id].date_to = program.date_to;
+            if (program.program_type != 'loyalty') {
+                agg[pe.coupon_id].date_to = program.date_to;
+            }
             return agg;
         }, {});
         for (const line of rewardLines) {
@@ -99,10 +103,12 @@ patch(PaymentScreen.prototype, {
                 couponData[line.coupon_id] = {
                     points: 0,
                     program_id: reward.program_id.id,
-                    date_to: reward.program_id.date_to,
                     coupon_id: line.coupon_id,
                     barcode: false,
                 };
+                if (reward.program_type != 'loyalty') {
+                    couponData[line.coupon_id].date_to = reward.program_id.date_to;
+                }
             }
             if (!couponData[line.coupon_id].line_codes) {
                 couponData[line.coupon_id].line_codes = [];

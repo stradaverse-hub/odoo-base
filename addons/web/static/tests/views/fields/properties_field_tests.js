@@ -4,6 +4,7 @@ import {
     click,
     clickDiscard,
     clickSave,
+    drag,
     dragAndDrop,
     editInput,
     editSelect,
@@ -17,6 +18,7 @@ import { toggleActionMenu } from "@web/../tests/search/helpers";
 import { createWebClient, doAction } from "@web/../tests/webclient/helpers";
 import { Many2XAutocomplete } from "@web/views/fields/relational_utils";
 import { makeView, setupViewRegistries } from "@web/../tests/views/helpers";
+import { makeServerError } from "@web/../tests/helpers/mock_server";
 import { SelectCreateDialog } from "@web/views/view_dialogs/select_create_dialog";
 import { browser } from "@web/core/browser/browser";
 import {
@@ -144,6 +146,10 @@ function getLocalStorageFold() {
         "fake.model,1337":
             JSON.parse(window.localStorage.getItem("properties.fold,fake.model,1337")) || [],
     };
+}
+
+function getPropertyHandleElement(propertyName) {
+    return target.querySelector(`*[property-name='${propertyName}'] .oi-draggable`);
 }
 
 QUnit.module("Fields", (hooks) => {
@@ -1089,6 +1095,57 @@ QUnit.module("Fields", (hooks) => {
             "Should have created a new user"
         );
     });
+
+    QUnit.test(
+        "properties: a relational property with an unevaluable domain shows no record count",
+        async function (assert) {
+            async function mockRPC(route, { method, model }) {
+                if (["check_access_rights", "check_access_rule"].includes(method)) {
+                    return true;
+                } else if (method === "get_available_models" && model === "ir.model") {
+                    return [{ model: "res.users", display_name: "User" }];
+                } else if (method === "fields_get" && model === "res.users") {
+                    return { name: { searchable: true, string: "Name", type: "char" } };
+                } else if (method === "search_count" && model === "res.users") {
+                    throw makeServerError({ message: "Wrong path" });
+                }
+            }
+
+            await makeView({
+                type: "form",
+                resModel: "partner",
+                resId: 2,
+                serverData,
+                arch: `
+                    <form>
+                        <sheet>
+                            <group>
+                                <field name="company_id"/>
+                                <field name="properties"/>
+                            </group>
+                        </sheet>
+                    </form>`,
+                mockRPC,
+            });
+
+            const popover = () => target.querySelector(".o_property_field_popover");
+            for (const propertyType of ["many2one", "many2many"]) {
+                await click(target, ".o_property_field:nth-child(2) .o_field_property_open_popover");
+                await changeType(target, propertyType);
+                // Selecting the model triggers the matching-records count, which fails here.
+                await click(popover(), ".o_field_property_definition_model input");
+                await click(popover(), ".o_field_property_definition_model .ui-menu-item:first-child");
+
+                assert.ok(popover(), `the ${propertyType} property editor stays open`);
+                assert.strictEqual(
+                    popover().textContent.includes("record(s)"),
+                    false,
+                    "no matching record count is shown when the domain cannot be evaluated"
+                );
+                await closePopover(target);
+            }
+        }
+    );
 
     /**
      * Test the properties many2many
@@ -2078,6 +2135,41 @@ QUnit.module("Fields", (hooks) => {
         }
     );
 
+    QUnit.test("properties: discard changes", async function (assert) {
+        async function mockRPC(route, { method, model, kwargs }) {
+            if (["check_access_rights", "check_access_rule"].includes(method)) {
+                return true;
+            }
+        }
+        await makeView({
+            type: "form",
+            resModel: "partner",
+            resId: 1,
+            serverData,
+            arch: `
+            <form>
+                <field name="company_id"/>
+                <field name="properties" widget="properties"/>
+            </form>`,
+            mockRPC,
+            actionMenus: {},
+        });
+        assert.strictEqual(
+            target.querySelector(".o_property_field:first-child input").value,
+            "char value",
+        );
+        await editInput(target, ".o_property_field:first-child input", "char updated");
+        assert.strictEqual(
+            target.querySelector(".o_property_field:first-child input").value,
+            "char updated",
+        );
+        await clickDiscard(target);
+        assert.strictEqual(
+            target.querySelector(".o_property_field:first-child input").value,
+            "char value",
+        );
+    });
+
     // ---------------------------------------------------
     // Test the properties groups
     // ---------------------------------------------------
@@ -2729,5 +2821,86 @@ QUnit.module("Fields", (hooks) => {
             target.querySelector(".o_property_field .o_property_field_value input").value,
             "0"
         );
+    });
+
+    QUnit.test(
+        "properties: moving single property to 2nd group in auto split mode",
+        async function (assert) {
+            await makePropertiesGroupView([false]);
+
+            const { moveTo, drop } = await drag(getPropertyHandleElement("property_1"));
+
+            const secondGroup = target.querySelector(".o_property_group:last-of-type");
+            await moveTo(secondGroup, "bottom");
+            await drop(target, "bottom-right");
+
+            assert.deepEqual(getGroups(), [
+                [["GROUP 1", "property_gen_2"]],
+                [
+                    ["GROUP 2", "property_gen_3"],
+                    ["Property 1", "property_1"],
+                ],
+            ]);
+        }
+    );
+
+    QUnit.test("properties: moving single property to 1st group", async function (assert) {
+        await makePropertiesGroupView([true, true, false]);
+
+        await dragAndDrop(
+            getPropertyHandleElement("property_3"),
+            getPropertyHandleElement("property_1")
+        );
+
+        assert.deepEqual(getGroups(), [
+            [
+                ["SEPARATOR 1", "property_1"],
+                ["Property 3", "property_3"],
+            ],
+            [["SEPARATOR 2", "property_2"]],
+        ]);
+    });
+
+    QUnit.test("properties: split, moving property from 2nd group to 1st", async function (assert) {
+        await makePropertiesGroupView([true, false, false]);
+
+        await dragAndDrop(
+            getPropertyHandleElement("property_3"),
+            getPropertyHandleElement("property_2"),
+            "top"
+        );
+
+        assert.deepEqual(getGroups(), [
+            [
+                ["SEPARATOR 1", "property_1"],
+                ["Property 3", "property_3"],
+                ["Property 2", "property_2"],
+            ],
+            [["GROUP 2", "property_gen_2"]],
+        ]);
+    });
+
+    QUnit.test("properties: split, moving property from 1st group to 2nd", async function (assert) {
+        await makePropertiesGroupView([true, false, false, false, false, false]);
+
+        await dragAndDrop(
+            getPropertyHandleElement("property_3"),
+            getPropertyHandleElement("property_6"),
+            "top"
+        );
+
+        assert.deepEqual(getGroups(), [
+            [
+                ["SEPARATOR 1", "property_1"],
+                ["Property 2", "property_2"],
+                ["Property 4", "property_4"],
+            ],
+            [
+                ["GROUP 2", "property_gen_2"],
+                ["Property 5", "property_5"],
+                ["Property 3", "property_3"],
+                ["Property 6", "property_6"],
+            ],
+        ]);
     });
 });

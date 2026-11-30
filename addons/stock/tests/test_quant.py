@@ -1171,6 +1171,141 @@ class StockQuant(TransactionCase):
                 'lot_id': lot_a.id,
             })
 
+    def test_set_on_hand_quantity_tracked_product(self):
+        """
+        Checks that you can update the on hand quantity of a tracked product
+        on a quant without a set lot.
+        """
+        quant_without_lot = self.env['stock.quant'].create({
+            'product_id': self.product_lot.id,
+            'location_id': self.stock_location.id,
+            'lot_id': False,
+        })
+        quant_without_lot.with_context({'inventory_mode': True}).inventory_quantity_auto_apply = 10.0
+        self.assertRecordValues(quant_without_lot, [{
+            'product_id': self.product_lot.id,
+            'quantity': 10.0,
+            'lot_id': False,
+        }])
+
+    def test_onchange_location_quantity(self):
+        """
+        Ensure that the quantity is correctly updated when changing the product or location,
+        based on existing quants in that location.
+        """
+        product = self.env['product.product'].create({
+            'name': 'ELCT',
+            'type': 'product',
+        })
+        quant = self.env['stock.quant'].create({
+            'location_id': self.stock_location.id,
+            'product_id': product.id,
+            'inventory_quantity': 10,
+        })
+        quant.action_apply_inventory()
+
+        form = Form(self.env['stock.quant'].with_context({'inventory_mode': True}))
+        form.product_id = product
+        form.location_id = self.stock_location
+        self.assertEqual(form.quantity, 10.0)
+        form.location_id = self.stock_subloc2
+        self.assertEqual(form.quantity, 0.0)
+
+    def test_forced_full_packaging_reservation(self):
+        '''
+        Ensure reservations respect the setting set on the product's category.
+        '''
+        self.env.user.groups_id += self.env.ref('product.group_stock_packaging')
+        six_pack = self.env['product.packaging'].create({
+            'name': '6 Pack',
+            'qty': 6,
+            'product_id': self.product.id,
+        })
+        self.product.categ_id.packaging_reserve_method = 'full'
+        # Delivery for 26 units
+        delivery = self.env['stock.picking'].create({
+            'picking_type_id': self.ref('stock.picking_type_out'),
+            'location_id': self.stock_location.id,
+            'location_dest_id': self.ref('stock.stock_location_customers'),
+            'move_ids': [Command.create({
+                'name': 'Test full packaging move',
+                'product_id': self.product.id,
+                'location_id': self.stock_location.id,
+                'location_dest_id': self.ref('stock.stock_location_customers'),
+                'product_uom_qty': 26,
+                'product_uom': self.product.uom_id.id,
+                'product_packaging_id': six_pack.id,
+            })],
+            'state': 'draft',
+        })
+
+        # Only 1 full packaging in stock, so reservation should be 6
+        self.env['stock.quant']._update_available_quantity(self.product, self.stock_location, 9)
+        delivery.action_confirm()
+        self.assertEqual(delivery.move_ids.quantity, 6)
+
+        # Plenty in stock, reservation should be the max amount of full packagings so 24
+        self.env['stock.quant']._update_available_quantity(self.product, self.stock_location, 100)
+        delivery.action_assign()
+        self.assertEqual(delivery.move_ids.quantity, 24)
+
+    def test_action_done_quants_cache_scope(self):
+        """ The quants cache built by '_action_done' holds the lots, packages
+        and owners of the validated move lines and nothing else. The strict
+        gathers of the loop match those exactly, so the other quants of the
+        product at the same locations are never read from the cache.
+        """
+        customer_location = self.env.ref('stock.stock_location_customers')
+        owner = self.env['res.partner'].create({'name': 'Owner'})
+        packages = self.env['stock.quant.package'].create([{'name': 'PACK-%s' % i} for i in range(3)])
+        for package in packages:
+            self.env['stock.quant']._update_available_quantity(self.product, customer_location, 1.0, package_id=package)
+        self.env['stock.quant']._update_available_quantity(self.product, customer_location, 1.0, owner_id=owner)
+        self.env['stock.quant']._update_available_quantity(self.product, customer_location, 1.0)
+        self.env['stock.quant']._update_available_quantity(self.product, self.stock_location, 3.0)
+
+        move = self.env['stock.move'].create({
+            'name': 'OUT 1 product in PACK-0',
+            'product_id': self.product.id,
+            'product_uom_qty': 1,
+            'product_uom': self.product.uom_id.id,
+            'location_id': self.stock_location.id,
+            'location_dest_id': customer_location.id,
+        })
+        move._action_confirm()
+        move._action_assign()
+        move.move_line_ids.write({'result_package_id': packages[0].id, 'quantity': 1})
+        move.picked = True
+
+        Quant = self.env.registry['stock.quant']
+        original = Quant._get_quants_cache_by_products_locations
+        caches = []
+
+        def spy(quants, *args, **kwargs):
+            cache = original(quants, *args, **kwargs)
+            # '_action_assign' builds an empty cache for moves without origin
+            if cache:
+                caches.append(cache)
+            return cache
+
+        self.patch(Quant, '_get_quants_cache_by_products_locations', spy)
+        move._action_done()
+
+        self.assertEqual(len(caches), 1)
+        self.assertEqual({key[3] for key in caches[0]}, {False, packages[0].id})
+        self.assertEqual({key[4] for key in caches[0]}, {False})
+        customer_quants = self.env['stock.quant'].search([
+            ('product_id', '=', self.product.id),
+            ('location_id', '=', customer_location.id),
+        ]).sorted('id')
+        self.assertRecordValues(customer_quants, [
+            {'package_id': packages[0].id, 'owner_id': False, 'quantity': 2.0},
+            {'package_id': packages[1].id, 'owner_id': False, 'quantity': 1.0},
+            {'package_id': packages[2].id, 'owner_id': False, 'quantity': 1.0},
+            {'package_id': False, 'owner_id': owner.id, 'quantity': 1.0},
+            {'package_id': False, 'owner_id': False, 'quantity': 1.0},
+        ])
+
 
 class StockQuantRemovalStrategy(TransactionCase):
     def setUp(self):

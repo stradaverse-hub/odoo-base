@@ -194,7 +194,8 @@ export class Chatter extends Component {
                 } else {
                     this.state.showAttachmentLoading = false;
                     this.state.isAttachmentBoxOpened =
-                        this.props.isAttachmentBoxVisibleInitially && this.attachments.length > 0;
+                        this.state.isAttachmentBoxOpened ||
+                        (this.props.isAttachmentBoxVisibleInitially && this.attachments.length > 0);
                 }
                 return () => browser.clearTimeout(this.loadingAttachmentTimeout);
             },
@@ -328,8 +329,8 @@ export class Chatter extends Component {
     }
 
     async reloadParentView() {
-        await this.props.saveRecord?.();
-        if (this.props.webRecord) {
+        const saved = await this.props.saveRecord?.();
+        if (this.props.webRecord && saved) {
             await this.props.webRecord.load();
         }
     }
